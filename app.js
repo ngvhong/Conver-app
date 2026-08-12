@@ -486,6 +486,99 @@
   // so nothing is silently lost.
 
   const OMML_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math";
+  const MATHML_NS = "http://www.w3.org/1998/Math/MathML";
+
+  // ---- Vietnamese accent repair (fixes "empty"/garbled Vietnamese text in
+  // exported formulas) -----------------------------------------------------
+  // KaTeX's MathML output doesn't emit precomposed Vietnamese letters like
+  // "ế", "ì", "ầ" as a single character. For any letter it has font metrics
+  // for (the Latin-1 Supplement range: à á â ã è é ê ì í ò ó ô õ ù ú ý), it
+  // decomposes it into a base letter plus a stacked accent, e.g.
+  //   <mover accent="true"><mtext>e</mtext><mo>ˆ</mo></mover>  for "ê"
+  // and nests these for double accents (ê + ´ = "ế"). The browser preview
+  // renders this decomposition correctly via KaTeX's own font/positioning,
+  // so it looks fine on screen — but the bundled `mathml2omml` converter
+  // doesn't reconstruct these stacked-accent structures, and silently drops
+  // the accent (or, for dotless-i bases, produces a stray "ı"). The visual
+  // symptom is Vietnamese words inside formulas (mostly \text{...}) coming
+  // out missing letters/accents, or effectively unreadable, in the .docx —
+  // even though nothing looked wrong in the on-page preview.
+  //
+  // Fix: before handing MathML to the converter, walk it and recompose
+  // these known accent stacks back into a single Unicode character
+  // ourselves (base letter + combining mark, normalized to NFC).
+  const KATEX_ACCENT_TO_COMBINING = {
+    "\u02CB": "\u0300", // ˋ grave  -> combining grave
+    "\u02CA": "\u0301", // ˊ acute  -> combining acute
+    "\u02C6": "\u0302", // ˆ circumflex -> combining circumflex
+    "\u02DC": "\u0303", // ˜ tilde -> combining tilde
+    "\u02D9": "\u0307", // dot above
+    "\u02D8": "\u0306", // breve
+  };
+
+  // Resolves an element to the plain-text character(s) it represents,
+  // recursively recomposing nested KaTeX accent stacks. Returns null if the
+  // element isn't a simple text leaf or a resolvable accent stack.
+  function resolveKatexAccentChar(el) {
+    if (!el) return null;
+    const tag = el.tagName && el.tagName.toLowerCase();
+    if (tag === "mtext" || tag === "mi" || tag === "mn") return el.textContent;
+    if (tag === "mover" && el.getAttribute("accent") === "true" && el.children.length === 2) {
+      const [baseEl, accentEl] = el.children;
+      if (!accentEl.tagName || accentEl.tagName.toLowerCase() !== "mo") return null;
+      const combining = KATEX_ACCENT_TO_COMBINING[accentEl.textContent];
+      if (!combining) return null;
+      let base = resolveKatexAccentChar(baseEl);
+      if (base == null) return null;
+      // KaTeX uses the dotless forms as the base under an accent (correct
+      // typographic practice) — swap back to the dotted letter before
+      // recomposing, or NFC normalization won't find a precomposed match.
+      if (base === "\u0131") base = "i"; // dotless ı -> i
+      if (base === "\u0237") base = "j"; // dotless ȷ -> j
+      return (base + combining).normalize("NFC");
+    }
+    return null;
+  }
+
+  // Replaces every top-level KaTeX accent-stack <mover> in `mathEl` with a
+  // single <mtext> holding the recomposed Unicode character.
+  function repairKatexAccents(mathEl) {
+    const allMovers = Array.from(mathEl.querySelectorAll('mover[accent="true"]'));
+    // Only handle outermost stacks; nested ones are resolved recursively by
+    // resolveKatexAccentChar when we process their outer ancestor.
+    const topLevel = allMovers.filter((mv) => {
+      const parent = mv.parentElement;
+      return !(parent && parent.closest('mover[accent="true"]'));
+    });
+    topLevel.forEach((mv) => {
+      const composed = resolveKatexAccentChar(mv);
+      if (composed) {
+        const replacement = mathEl.ownerDocument.createElementNS(MATHML_NS, "mtext");
+        replacement.textContent = composed;
+        mv.replaceWith(replacement);
+      }
+    });
+  }
+
+  // The converter also merges adjacent text runs into one <m:t> but drops
+  // whitespace at the seams (e.g. "vô" + " nghiệm" → "vônghiệm"). Since a
+  // Vietnamese word is often split across several <mtext>/repaired-accent
+  // nodes (one per accented letter), pre-merge consecutive <mtext> siblings
+  // ourselves so the space-dropping seam never happens.
+  function mergeAdjacentMathText(mathEl) {
+    mathEl.querySelectorAll("mrow, semantics").forEach((parent) => {
+      let child = parent.firstElementChild;
+      while (child) {
+        const next = child.nextElementSibling;
+        if (next && child.tagName.toLowerCase() === "mtext" && next.tagName.toLowerCase() === "mtext") {
+          child.textContent += next.textContent;
+          next.remove();
+          continue; // re-check the (now extended) child against its new sibling
+        }
+        child = next;
+      }
+    });
+  }
 
   // Converts a rendered KaTeX node's MathML into an OMML XML string
   // ("<m:oMath …>…</m:oMath>"), or null if that isn't possible right now.
@@ -501,6 +594,8 @@
       // otherwise).
       const clean = mathEl.cloneNode(true);
       clean.querySelectorAll("annotation, annotation-xml").forEach((a) => a.remove());
+      repairKatexAccents(clean);
+      mergeAdjacentMathText(clean);
 
       const mathMlString = new XMLSerializer().serializeToString(clean);
       const ommlXml = MathML2OMML.mml2omml(mathMlString);
@@ -522,15 +617,55 @@
     }
   }
 
+  // Recursively converts a parsed XML DOM element into a docx.js
+  // ImportedXmlComponent tree, using the library's own public
+  // constructor/`.push()` API directly.
+  //
+  // Why not just call `docx.ImportedXmlComponent.fromXmlString(xml)`?
+  // In the docx.js build this app loads (docx@8.5.0), that helper has a
+  // bug: it hands the *root wrapper* object from its internal XML parser
+  // (which has no tag name of its own) straight to `new
+  // ImportedXmlComponent(name, attrs)` instead of descending into the
+  // actual top element first. `name` ends up `undefined`, and the
+  // resulting node serializes as a literal `<undefined>...</undefined>`
+  // tag wrapping the real `<m:oMath>`. Word doesn't recognize
+  // `<undefined>`, silently discards it and everything inside — which is
+  // exactly why every formula was exporting as a blank space regardless
+  // of its content or language. Building the tree ourselves from a
+  // browser-parsed DOM sidesteps that bug entirely.
+  function domElementToImportedXml(el) {
+    const attrs = {};
+    let hasAttrs = false;
+    Array.from(el.attributes || []).forEach((attr) => {
+      attrs[attr.name] = attr.value;
+      hasAttrs = true;
+    });
+    const comp = new docx.ImportedXmlComponent(el.tagName, hasAttrs ? attrs : undefined);
+    Array.from(el.childNodes).forEach((child) => {
+      if (child.nodeType === Node.ELEMENT_NODE) {
+        comp.push(domElementToImportedXml(child));
+      } else if (child.nodeType === Node.TEXT_NODE && child.textContent) {
+        comp.push(child.textContent);
+      }
+    });
+    return comp;
+  }
+
+  function importedXmlFromString(xmlString) {
+    const parsed = new DOMParser().parseFromString(xmlString, "application/xml");
+    if (parsed.querySelector("parsererror")) throw new Error("OMML XML parse error");
+    return domElementToImportedXml(parsed.documentElement);
+  }
+
   // Builds a docx.js paragraph-child (an ImportedXmlComponent wrapping real
   // OMML) for a KaTeX node, or null if OMML isn't available — in which case
   // the caller should fall back to plain $…$ / $$…$$ text.
   function mathNodeToDocxChild(katexRootEl) {
-    if (!docx.ImportedXmlComponent || typeof docx.ImportedXmlComponent.fromXmlString !== "function") return null;
+    if (!docx.ImportedXmlComponent) return null;
     const xml = mathNodeToOmmlXml(katexRootEl);
     if (!xml) return null;
     try {
-      return docx.ImportedXmlComponent.fromXmlString(xml);
+      return importedXmlFromString(xml);
     } catch (e) {
       console.warn("Không chèn được OMML vào docx, dùng văn bản LaTeX thay thế.", e);
       return null;
